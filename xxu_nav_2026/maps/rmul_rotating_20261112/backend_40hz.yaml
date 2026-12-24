@@ -1,0 +1,6 @@
+# Explicit RMUL simulation trial. Reject distant plane matches and downweight
+# residuals above 3 cm before solving. Keep the inherited NIS and trust gates.
+extends: backend_experimental.yaml
+registration:
+  max_correspondence_distance: 0.25
+  huber_delta: 0.03

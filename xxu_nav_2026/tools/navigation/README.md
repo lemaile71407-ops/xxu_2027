@@ -158,6 +158,18 @@ map --动态--> odom --动态 30 Hz--> base_link --静态--> 传感器（直接�
 
 ## MPPI 路线基准与速度链分析
 
+RMUL 旋转地图的[导航配置](../../maps/rmul_rotating_20261112/navigation.yaml)将控制器和速度平滑器同步到 30 Hz。40 Hz 仅用于显式仿真试验，保留原速度上限，采用 64 步、每步 25 ms 的预测窗口，并加载[试验定位参数](../../maps/rmul_rotating_20261112/backend_40hz.yaml)。
+
+```bash
+./tools/navigation/start_rmul.sh --profile tested_sim --mppi-40hz
+```
+
+追加 `--crossing-yield` 可启用横穿避让评分，与 `--spin` 互斥。追加 `--dynamic-vehicle` 只生成第二辆车，仍需单独发送速度指令。实车雷达随大 yaw 转动，仿真结果不能确认实车视野和转速响应。
+
+[导航回归工具](check_ega_navigation.py)的 `--through` 将多个目标合并为一条路线，按顺序核验途经点，默认半径为 0.7 m。检查输出的 `result.json` 时，同时核对 `goals[].via_evidence`、`navigation_paused` 和 `shutdown`。正常退出先暂停 Nav2，再结束 launch，强制清理计为失败。
+
+2026-12-25 在 Jazzy 下重建两个 bringup 包，4 组 C++ 评分器测试和 54 项 Python 相关检查通过。无界面单车仿真从 `(2, 2)` 起步，30 Hz 直行至 `(3, 2)` 停稳误差 4.3 cm。40 Hz 启用横穿评分，依次通过 `(5.9, 2)`、`(5.9, 1.15)` 后到达 `(2, 1.15)`，停稳误差 0.8 cm。两次均无控制周期超时告警，暂停和退出通过。每条路线仅跑一次，未覆盖移动障碍或实车。
+
 保留以下只读记录与离线分析工具：
 
 | 文件 | 用途 |

@@ -58,7 +58,7 @@ def external_setup(context):
             'tf_output_topic': '/sentry/tf/odometry',
         }),
         include(Path(bringup_share) / 'launch/navigation.launch.py', {
-            'idle_scan': lc('idle_scan'),
+            'idle_scan': lc('idle_scan'), 'stage_lifecycle': 'true',
             'enable_localization': 'true', 'localization_mode': 'external',
             'use_sim_time': 'true', 'rviz': lc('rviz'),
             'map': lc('external_map'), 'params_file': lc('external_nav2_params'),

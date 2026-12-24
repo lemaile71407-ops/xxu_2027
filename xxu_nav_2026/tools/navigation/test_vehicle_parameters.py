@@ -21,9 +21,10 @@ from launch_ros.actions import Node
 from launch_ros.utilities import evaluate_parameters, normalize_parameters
 import yaml
 
-from xxu_bringup.launch_helpers import (
-    RobotGeometryParameters, RobotProfile, nav2_parameters,
+from xxu_bringup.navigation_parameters import (
+    RobotGeometryParameters, nav2_parameters,
 )
+from xxu_bringup.robot_profiles import RobotProfile
 from xxu_bringup.sensor_launch import sensor_preprocessing
 
 
@@ -46,6 +47,60 @@ def active_nodes(actions, context):
 
 
 class VehicleParametersTest(unittest.TestCase):
+    def test_rmul_mppi_period_horizon_and_smoothing(self):
+        path = SHARE.parents[1] / 'maps/rmul_rotating_20261112/navigation.yaml'
+        params = yaml.safe_load(path.read_text())
+        controller = params['controller_server']['ros__parameters']
+        follow = controller['FollowPath']
+        smoother = params['velocity_smoother']['ros__parameters']
+        frequency = controller['controller_frequency']
+        self.assertAlmostEqual(follow['model_dt'], 1. / frequency)
+        self.assertGreaterEqual(smoother['smoothing_frequency'], frequency)
+        # Keep the original 32 / 15 s lookahead to within half a prediction step.
+        self.assertAlmostEqual(follow['time_steps'] * follow['model_dt'], 32. / 15.,
+                               delta=follow['model_dt'] / 2.)
+        self.assertEqual(smoother['max_velocity'][:2], [follow['vx_max'], follow['vy_max']])
+        self.assertEqual(smoother['max_accel'][:2], [follow['ax_max'], follow['ay_max']])
+
+    def test_mppi_40hz_straight_approach_only_changes_trial(self):
+        from xxu_bringup.navigation_parameters import mppi_40hz_parameters
+        path = SHARE.parents[1] / 'maps/rmul_rotating_20261112/navigation.yaml'
+        source = yaml.safe_load(path.read_text())
+        trial = mppi_40hz_parameters(source)
+        self.assertEqual(source, yaml.safe_load(path.read_text()))
+        self.assertEqual(trial, mppi_40hz_parameters(trial))
+        controller = trial['controller_server']['ros__parameters']
+        follow = controller['FollowPath']
+        self.assertEqual(controller['controller_frequency'], 40.)
+        self.assertAlmostEqual(follow['model_dt'] * follow['time_steps'], 1.6)
+        self.assertEqual(trial['velocity_smoother']['ros__parameters']['smoothing_frequency'], 40.)
+        local = trial['local_costmap']['local_costmap']['ros__parameters']
+        original_local = source['local_costmap']['local_costmap']['ros__parameters']
+        self.assertEqual(original_local['global_frame'], 'odom')
+        self.assertEqual(local, dict(original_local, global_frame='map'))
+        self.assertTrue(local['rolling_window'])
+        self.assertEqual(trial['global_costmap'], source['global_costmap'])
+        original = source['controller_server']['ros__parameters']
+        self.assertNotIn('StraightApproachCritic', original['FollowPath']['critics'])
+        replaced = ('GoalCritic', 'PathFollowCritic')
+        expected = ['Route' + name if name in replaced else name
+                    for name in original['FollowPath']['critics']]
+        self.assertEqual(follow['critics'], expected + ['StraightApproachCritic'])
+        crossing = mppi_40hz_parameters(source, crossing_yield=True)
+        self.assertEqual(crossing, mppi_40hz_parameters(crossing, crossing_yield=True))
+        crossing_critics = crossing['controller_server']['ros__parameters']['FollowPath']['critics']
+        self.assertEqual(crossing_critics.pop(), 'CrossingCritic')
+        self.assertEqual(crossing, trial)
+        for critic in replaced:
+            self.assertEqual(follow['Route' + critic], original['FollowPath'][critic])
+        self.assertEqual(trial['collision_monitor'], source['collision_monitor'])
+        self.assertEqual(controller['goal_checker'], original['goal_checker'])
+        for key in ('vx_min', 'vx_max', 'vy_max', 'ax_min', 'ax_max', 'ay_min', 'ay_max'):
+            self.assertEqual(follow[key], original['FollowPath'][key])
+        source['controller_server']['ros__parameters']['FollowPath']['motion_model'] = 'DiffDrive'
+        with self.assertRaises(ValueError):
+            mppi_40hz_parameters(source)
+
     def test_spin_profile_preserves_collision_and_stopped_goal_configuration(self):
         from xxu_bringup.navigation_parameters import continuous_spin_parameters
         source = yaml.safe_load((SHARE / 'config/nav2_navigation.yaml').read_text())
@@ -114,6 +169,28 @@ class VehicleParametersTest(unittest.TestCase):
         self.assertEqual(packages.count('nav2_controller'), 1)
         self.assertNotIn('nav2_amcl', packages)
         self.assertNotIn('xxu_gicp_localization', packages)
+
+    def test_staged_managers_wait_for_both_lifecycle_services(self):
+        spec = importlib.util.spec_from_file_location(
+            'staged_navigation', SHARE / 'launch/navigation.launch.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        context = LaunchContext()
+        context.launch_configurations['use_map_server'] = 'true'
+        managers = [object()]
+        services = {
+            '/controller_server/get_state': ['lifecycle_msgs/srv/GetState'],
+            '/controller_server/change_state': ['lifecycle_msgs/srv/ChangeState'],
+            '/map_server/get_state': ['lifecycle_msgs/srv/GetState'],
+        }
+        with patch('launch_ros.ros_adapters.get_ros_node') as get_node:
+            get_node.return_value.get_service_names_and_types.return_value = services
+            args = (context, ['controller_server'], managers)
+            self.assertIsInstance(module.wait_for_lifecycle_servers(*args)[0], module.TimerAction)
+            services['/map_server/change_state'] = ['lifecycle_msgs/srv/ChangeState']
+            self.assertIs(module.wait_for_lifecycle_servers(*args), managers)
+            del services['/controller_server/get_state']
+            self.assertIsInstance(module.wait_for_lifecycle_servers(*args)[0], module.TimerAction)
 
     def test_navigation_launch_startup_modes(self):
         spec = importlib.util.spec_from_file_location(
@@ -184,6 +261,10 @@ class VehicleParametersTest(unittest.TestCase):
             servers = module.navigation_server_nodes('/nav.yaml', [], module.interfaces())
             map_server = module.map_server_node('/nav.yaml', '/map.yaml', 'true')
         self.assertEqual(len(servers), 8)
+        monitor, = [server for server in servers if server.get('name') == 'collision_monitor']
+        self.assertEqual(monitor['package'], 'xxu_bringup')
+        self.assertEqual(monitor['executable'], 'collision_monitor_main')
+        self.assertEqual(monitor['parameters'], ['/nav.yaml'])
         self.assertNotIn('nav2_amcl', {node['package'] for node in servers})
         self.assertNotIn('xxu_gicp_localization', {node['package'] for node in servers})
         self.assertEqual(map_server['package'], 'nav2_map_server')
