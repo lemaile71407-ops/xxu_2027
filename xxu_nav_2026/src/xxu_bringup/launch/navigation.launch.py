@@ -2,7 +2,7 @@
 
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, GroupAction, LogInfo
+from launch.actions import DeclareLaunchArgument, GroupAction, LogInfo, OpaqueFunction, TimerAction
 from launch.conditions import IfCondition
 from launch.substitutions import (
     AndSubstitution, LaunchConfiguration, NotSubstitution, OrSubstitution, PathJoinSubstitution,
@@ -87,8 +87,8 @@ def navigation_server_nodes(selected_nav_params, nav2_common_remaps, contract):
             remappings=nav2_common_remaps + [("cmd_vel", contract.topic("navigation.controller_output", relative=True))],
         ),
         Node(
-            package="nav2_collision_monitor",
-            executable="collision_monitor",
+            package="xxu_bringup",
+            executable="collision_monitor_main",
             name="collision_monitor",
             output="screen",
             parameters=[selected_nav_params],
@@ -111,6 +111,26 @@ def localization_lifecycle_manager(use_sim_time, autostart, localization_lifecyc
             "node_names": localization_lifecycle_nodes,
         }],
     )
+
+
+def wait_for_lifecycle_servers(context, names, managers):
+    """Let discovery finish before the managers create their service clients."""
+    from launch_ros.ros_adapters import get_ros_node
+    node = get_ros_node(context)
+    required = list(names)
+    if IfCondition(LaunchConfiguration('use_map_server')).evaluate(context):
+        required.append('map_server')
+    services = dict(node.get_service_names_and_types())
+    missing = [
+        f'/{name}/{operation}' for name in required
+        for operation, kind in [('get_state', 'GetState'), ('change_state', 'ChangeState')]
+        if f'lifecycle_msgs/srv/{kind}' not in services.get(f'/{name}/{operation}', ())
+    ]
+    if not missing:
+        return managers
+    node.get_logger().info('Waiting for ' + ', '.join(missing), throttle_duration_sec=5.0)
+    return [TimerAction(period=0.25, actions=[
+        OpaqueFunction(function=wait_for_lifecycle_servers, args=[names, managers])])]
 
 
 def generate_launch_description():
@@ -164,7 +184,31 @@ def generate_launch_description():
         },
     )
 
+    staged = LaunchConfiguration('stage_lifecycle')
+    managers = [
+        localization_lifecycle_manager(use_sim_time, autostart, ['map_server'],
+                                       condition=IfCondition(use_map_server)),
+        Node(
+            package="nav2_lifecycle_manager",
+            executable="lifecycle_manager",
+            name="lifecycle_manager_navigation",
+            output="screen",
+            parameters=[{
+                "use_sim_time": use_sim_time,
+                "autostart": ParameterValue(navigation_autostart, value_type=bool),
+                "node_names": navigation_lifecycle_nodes,
+            }],
+        ),
+    ]
+    manager_actions = [
+        GroupAction(actions=managers, condition=IfCondition(NotSubstitution(staged))),
+        OpaqueFunction(
+            function=wait_for_lifecycle_servers,
+            args=[navigation_lifecycle_nodes, managers],
+            condition=IfCondition(staged)),
+    ]
     return LaunchDescription([
+        DeclareLaunchArgument('stage_lifecycle', default_value='false', choices=['true', 'false']),
         DeclareLaunchArgument('robot_geometry_file', default_value=''),
         DeclareLaunchArgument('localization_mode', default_value='external',
                              choices=['external']),
@@ -232,20 +276,8 @@ def generate_launch_description():
             actions=[
                 map_server_node(configured_params, map_file, use_sim_time,
                                 condition=IfCondition(use_map_server)),
-                localization_lifecycle_manager(use_sim_time, autostart, ['map_server'],
-                                               condition=IfCondition(use_map_server)),
                 *navigation_server_nodes(selected_nav_params, nav2_common_remaps, contract),
-                Node(
-                    package="nav2_lifecycle_manager",
-                    executable="lifecycle_manager",
-                    name="lifecycle_manager_navigation",
-                    output="screen",
-                    parameters=[{
-                        "use_sim_time": use_sim_time,
-                        "autostart": ParameterValue(navigation_autostart, value_type=bool),
-                        "node_names": navigation_lifecycle_nodes,
-                    }],
-                ),
+                *manager_actions,
                 Node(
                     package="xxu_bringup",
                     executable="nav2_navigation_startup.py",
@@ -254,6 +286,8 @@ def generate_launch_description():
                     condition=IfCondition(OrSubstitution(wait_for_startup, idle_scan)),
                     parameters=[{
                         "use_sim_time": use_sim_time,
+                        "require_static_map": ParameterValue(
+                            AndSubstitution(staged, use_map_server), value_type=bool),
                         "require_localization": ParameterValue(
                             OrSubstitution(wait_for_localization, NotSubstitution(wait_for_tf_only)),
                             value_type=bool),

@@ -1,5 +1,90 @@
 """Pure acceptance checks shared by navigation runs and offline regressions."""
 import math
+import re
+
+
+def controller_timing_evidence(lines):
+    """Report Nav2's own loop warnings separately from command arrival jitter."""
+    frequency_hz = None
+    missed = 0
+    for line in lines:
+        if 'controller_server' not in line:
+            continue
+        match = re.search(r'Controller frequency set to ([0-9.]+)\s*Hz', line)
+        if match:
+            frequency_hz = float(match[1])
+        if 'Control loop missed its desired rate' in line:
+            missed += 1
+    return {'frequency_hz': frequency_hz, 'deadline_warnings': missed}
+
+
+def shutdown_evidence(lines, *, require_startup=True):
+    """Match each monitored launch process to its own clean exit."""
+    pattern = re.compile(
+        r'\[(collision_monitor(?:_main)?|parameter_bridge|gazebo|nav2_navigation_startup\.py)-(\d+)\]: '
+        r'process (started with pid|has finished cleanly|has died)')
+    started = set()
+    clean = set()
+    failed = set()
+    for line in lines:
+        if '[launch]: Caught exception in launch' in line:
+            failed.add('launch')
+        match = pattern.search(line)
+        if not match:
+            continue
+        name, index, event = match.groups()
+        process = f'{name}-{index}'
+        if event == 'started with pid':
+            started.add(process)
+        elif event == 'has finished cleanly':
+            clean.add(process)
+        else:
+            failed.add(process)
+    monitor_seen = any(name.startswith('collision_monitor') for name in started)
+    startup_seen = any(name.startswith('nav2_navigation_startup.py-') for name in started)
+    missing = started - clean
+    return {
+        'passed': monitor_seen and (startup_seen or not require_startup) and not missing and not failed,
+        'started': sorted(started), 'clean': sorted(clean),
+        'failed': sorted(failed), 'without_clean_exit': sorted(missing),
+    }
+
+
+def waypoint_evidence(waypoints, positions, radius_m):
+    """Match distinct truth samples in order, including on routes that double back."""
+    if not math.isfinite(radius_m) or radius_m <= 0:
+        raise ValueError('Waypoint radius must be positive and finite')
+    positions = list(positions)
+    hits = []
+    for index, position in enumerate(positions):
+        if len(hits) == len(waypoints):
+            break
+        if math.dist(position, waypoints[len(hits)]) <= radius_m:
+            hits.append(index)
+    return {
+        'passed': len(hits) == len(waypoints),
+        'radius_m': radius_m,
+        'ordered_hit_indices': hits,
+        'min_distance_m': [
+            min((math.dist(point, pos) for pos in positions), default=None)
+            for point in waypoints],
+    }
+
+
+def sampled_overshoot_m(start, target, positions):
+    """Peak distance beyond the target plane normal to the start-to-goal line."""
+    dx = target[0] - start[0]
+    dy = target[1] - start[1]
+    length = math.hypot(dx, dy)
+    if length == 0:
+        return None
+    peak = None
+    for x, y in positions:
+        distance = ((x - target[0]) * dx + (y - target[1]) * dy) / length
+        if not math.isfinite(distance):
+            return None
+        peak = max(peak or 0., distance)
+    return peak
 
 
 def parking_evidence(history, now, sim_time):

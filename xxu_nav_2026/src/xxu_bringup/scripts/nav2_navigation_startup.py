@@ -6,6 +6,7 @@ from pathlib import Path
 import signal
 import time
 
+from nav_msgs.msg import OccupancyGrid
 from nav2_msgs.srv import ManageLifecycleNodes
 import rclpy
 from rclpy.executors import ExternalShutdownException
@@ -80,6 +81,11 @@ class NavigationStartup(Node):
             self.readiness.observe,
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
         )
+        self.map_ready = not self.declare_parameter('require_static_map', False).value
+        if not self.map_ready:
+            self.map_subscription = self.create_subscription(
+                OccupancyGrid, 'map', self.observe_map,
+                QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.manager_service = self.get_parameter('manager_service').value
         self.client = self.create_client(ManageLifecycleNodes, self.manager_service)
         self.request_sent = False
@@ -90,6 +96,10 @@ class NavigationStartup(Node):
             self.timer.cancel()
         self.idle_scan = IdleScan(self) if self.get_parameter('idle_scan').value else None
 
+    def observe_map(self, message):
+        cells = message.info.width * message.info.height
+        self.map_ready = cells > 0 and cells == len(message.data) and message.info.resolution > 0
+
     def try_start(self):
         if self.request_sent:
             return
@@ -98,6 +108,9 @@ class NavigationStartup(Node):
                 f'Waiting for navigation lifecycle manager at {self.manager_service}',
                 throttle_duration_sec=5.0,
             )
+            return
+        if not self.map_ready:
+            self.get_logger().info('Waiting for static occupancy grid', throttle_duration_sec=5.0)
             return
         ready, reasons = self.readiness.check(
             time.monotonic(), self.get_clock().now().nanoseconds
@@ -133,12 +146,20 @@ class NavigationStartup(Node):
 
 def main():
     # Keep the ROS context alive long enough to cancel our owned Spin on exit.
+    stopping = False
+
+    def request_stop(_signum, _frame):
+        nonlocal stopping
+        stopping = True
+
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
-    signal.signal(signal.SIGINT, signal.default_int_handler)
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    signal.signal(signal.SIGINT, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
     node = NavigationStartup()
     try:
-        rclpy.spin(node)
+        # A paused /clock cannot wake a ROS timer to dispatch Python signals.
+        while not stopping and rclpy.ok():
+            rclpy.spin_once(node, timeout_sec=0.1)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:

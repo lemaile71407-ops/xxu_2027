@@ -1,0 +1,8 @@
+<library path="xxu_mppi_critics">
+  <class type="mppi::critics::StraightApproachCritic" base_class_type="mppi::critics::CriticFunction">
+    <description>Score short straight approaches against a distance-based braking profile.</description>
+  </class>
+  <class type="mppi::critics::RouteGoalCritic" base_class_type="mppi::critics::CriticFunction"/>
+  <class type="mppi::critics::RoutePathFollowCritic" base_class_type="mppi::critics::CriticFunction"/>
+  <class type="mppi::critics::CrossingCritic" base_class_type="mppi::critics::CriticFunction"/>
+</library>

@@ -3,15 +3,19 @@
 set -euo pipefail
 WS_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 profile=""; gui=true; spin=false; dynamic_vehicle=false; idle_scan=false; extra=()
+mppi_40hz=false
+crossing_yield=false
 while (($#)); do
   case "$1" in
     --profile) profile=${2:?--profile needs baseline or tested_sim}; shift 2 ;;
     --headless) gui=false; shift ;;
+    --mppi-40hz) mppi_40hz=true; shift ;;
+    --crossing-yield) crossing_yield=true; shift ;;
     --spin) spin=true; shift ;;
     --dynamic-vehicle) dynamic_vehicle=true; shift ;;
     --idle-scan) idle_scan=true; shift ;;
     --) shift; extra=("$@"); break ;;
-    -h|--help) echo "Usage: $0 --profile baseline|tested_sim [--headless] [--spin] [--idle-scan] [--dynamic-vehicle] [-- launch_arg:=value ...]"; exit 0 ;;
+    -h|--help) echo "Usage: $0 --profile baseline|tested_sim [--headless] [--mppi-40hz] [--crossing-yield] [--spin] [--idle-scan] [--dynamic-vehicle] [-- launch_arg:=value ...]"; exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -22,6 +26,17 @@ case "$profile" in
 esac
 if [[ "$spin" == true && "$profile" != tested_sim ]]; then
   echo '--spin is an explicit tested_sim trial only.' >&2; exit 2
+fi
+if [[ "$mppi_40hz" == true && "$profile" != tested_sim ]]; then
+  echo '--mppi-40hz requires --profile tested_sim.' >&2
+  exit 2
+fi
+if [[ "$crossing_yield" == true && ( "$mppi_40hz" != true || "$spin" == true ) ]]; then
+  echo '--crossing-yield requires --mppi-40hz without the competing --spin objective.' >&2
+  exit 2
+fi
+if [[ "$mppi_40hz" == true ]]; then
+  backend=backend_40hz.yaml
 fi
 # Reset package/library lookup inside this child shell, preserving the caller's environment.
 unset AMENT_PREFIX_PATH CMAKE_PREFIX_PATH COLCON_PREFIX_PATH PYTHONPATH LD_LIBRARY_PATH
@@ -46,13 +61,16 @@ if [[ "$profile" == tested_sim || "$idle_scan" == true ]]; then
     cp "$WS_DIR/tools/navigation/yaw_stability_profile.yaml" "$geometry_dir/navigation_profile.yaml"
     geometry="$geometry_dir/geometry.json"
   fi
-  if [[ "$spin" == true || "$idle_scan" == true ]]; then
-    nav_params="$geometry_dir/navigation_spin.yaml"
-    python3 - "$map/navigation.yaml" "$nav_params" "$spin" "$idle_scan" <<'PY'
+  if [[ "$spin" == true || "$idle_scan" == true || "$mppi_40hz" == true ]]; then
+    nav_params="$geometry_dir/navigation_trial.yaml"
+    python3 - "$map/navigation.yaml" "$nav_params" "$spin" "$idle_scan" "$mppi_40hz" "$crossing_yield" <<'PY'
 import sys, yaml
-from xxu_bringup.navigation_parameters import continuous_spin_parameters
+from xxu_bringup.navigation_parameters import continuous_spin_parameters, mppi_40hz_parameters
 with open(sys.argv[1]) as handle:
     params = yaml.safe_load(handle)
+if sys.argv[5] == "true":
+    params = mppi_40hz_parameters(params, crossing_yield=sys.argv[6] == "true")
+    print("Experimental MPPI 40 Hz with 1.60 s prediction horizon")
 if sys.argv[3] == "true":
     params = continuous_spin_parameters(params)
 if sys.argv[4] == "true":

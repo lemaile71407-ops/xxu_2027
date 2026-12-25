@@ -66,7 +66,7 @@ controller_server:
   ros__parameters:
     use_sim_time: true
     enable_stamped_cmd_vel: true
-    controller_frequency: 15.0
+    controller_frequency: 30.0
     costmap_update_timeout: 0.3
     min_x_velocity_threshold: 0.001
     min_y_velocity_threshold: 0.001
@@ -90,11 +90,11 @@ controller_server:
     FollowPath:
       plugin: nav2_mppi_controller::MPPIController
       motion_model: Omni
-      time_steps: 32
-      model_dt: 0.0666667
+      time_steps: 64
+      model_dt: 0.03333333333333333
       batch_size: 1500
       iteration_count: 1
-      temperature: 0.4
+      temperature: 0.045
       gamma: 0.015
       vx_std: 0.35
       vy_std: 0.35
@@ -112,7 +112,7 @@ controller_server:
       transform_tolerance: 1.0
       max_robot_pose_search_dist: 2.0
       retry_attempt_limit: 2
-      regenerate_noises: false
+      regenerate_noises: true
       open_loop: false
       visualize: false
       TrajectoryVisualizer:
@@ -320,7 +320,7 @@ velocity_smoother:
   ros__parameters:
     use_sim_time: true
     enable_stamped_cmd_vel: true
-    smoothing_frequency: 20.0
+    smoothing_frequency: 30.0
     scale_velocities: false
     feedback: OPEN_LOOP
     max_velocity:

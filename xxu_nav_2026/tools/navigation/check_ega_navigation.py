@@ -20,14 +20,15 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.action import ActionClient
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.parameter import Parameter
-from geometry_msgs.msg import TwistStamped
+from geometry_msgs.msg import PoseStamped, TwistStamped
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan, JointState
 from rosgraph_msgs.msg import Clock
 from tf2_msgs.msg import TFMessage
 from std_msgs.msg import Bool, String
-from nav2_msgs.action import NavigateToPose
+from nav2_msgs.action import NavigateThroughPoses, NavigateToPose
 from nav2_msgs.msg import CollisionMonitorState
+from nav2_msgs.srv import ManageLifecycleNodes
 from lifecycle_msgs.srv import GetState
 from rcl_interfaces.srv import GetParameters
 from tf2_ros import Buffer, TransformListener
@@ -36,8 +37,57 @@ from ament_index_python.packages import get_package_share_directory
 
 
 from navigation_evidence import (
-    localization_stability_evidence, parking_evidence, stationary_velocity_evidence,
+    controller_timing_evidence, localization_stability_evidence, parking_evidence,
+    sampled_overshoot_m, shutdown_evidence, stationary_velocity_evidence, waypoint_evidence,
 )
+
+
+def synchronized_clock(latest, clock, spin):
+    """Wait for /clock to cover a fixed observation, never synthesize a timestamp."""
+    deadline = time.monotonic() + .05
+    while clock() < latest and time.monotonic() < deadline:
+        spin(.002)
+    return clock()
+
+
+def parking_snapshot(history, clock, spin):
+    """Freeze the sample window before waiting for the independent /clock callback."""
+    snapshot = {key: list(rows) for key, rows in history.items()}
+    now = time.monotonic()
+    latest = max((rows[-1][1] for key, rows in snapshot.items()
+                  if key != 'source_odom' and rows), default=clock())
+    sim_time = synchronized_clock(latest, clock, spin)
+    result = parking_evidence(snapshot, now, sim_time)
+    result['clock_minus_latest_s'] = sim_time - latest
+    return result
+
+
+def stop_launch(proc):
+    """Stop our isolated Launch session, then collect shell-spawned Gazebo."""
+    # Noninteractive Launch forwards SIGINT. Broadcasting now would interrupt
+    # bridge teardown a second time.
+    proc.send_signal(signal.SIGINT)
+    try:
+        proc.wait(timeout=12)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait(timeout=5)
+        return True
+
+    # ros_gz_sim uses a shell that may exit before its server.
+    try:
+        os.killpg(proc.pid, signal.SIGINT)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            os.killpg(proc.pid, 0)
+            time.sleep(.05)
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 def main():
@@ -60,6 +110,10 @@ def main():
                    help='Opt-in profile copied beside a temporary geometry file; defaults stay unchanged')
     p.add_argument('--goals', default='[[6.59,4.44],[2,2],[3,2],[2,3],[2,2]]')
     p.add_argument('--poses', help='JSON list of [x, y, yaw_rad] goals; checks physical yaw')
+    p.add_argument('--through', action='store_true',
+                   help='Send --goals as one NavigateThroughPoses action, settling only at the end')
+    p.add_argument('--via-radius', type=float, default=0.7,
+                   help='Waypoint acceptance radius in metres, matching Nav2 RemovePassedGoals')
     p.add_argument('--yaw-tolerance', type=float, default=.2)
     p.add_argument('--settle-seconds', type=float, default=2.,
                    help='Post-goal stationary observation in wall seconds (at least 2)')
@@ -82,6 +136,13 @@ def main():
     if (not math.isfinite(args.localization_stability_seconds) or args.localization_stability_seconds < 0
             or (args.localization_stability_seconds and not args.external_localization)):
         p.error('localization-stability-seconds must be nonnegative and requires external localization')
+    if args.through and (args.poses or len(targets) < 2):
+        p.error('--through requires at least two XY points in --goals')
+    if args.through and (not math.isfinite(args.via_radius) or args.via_radius <= 0):
+        p.error('--via-radius must be finite and positive')
+    waypoints = targets[:-1] if args.through else []
+    if args.through:
+        targets = targets[-1:]
     goals = [target[:2] for target in targets]
     folder = args.output_dir.resolve() / args.name
     folder.mkdir(parents=True, exist_ok=False)
@@ -109,13 +170,15 @@ def main():
               'gz_partition': os.environ['GZ_PARTITION'], 'goals': [],
               'physical_xy_tolerance_m': args.tolerance, 'expected_goal_count': len(goals),
               'settle_seconds': args.settle_seconds}
+    if args.through:
+        report['via_xy'] = waypoints
     if args.poses:
         report['physical_yaw_tolerance_rad'] = args.yaw_tolerance
     if args.profile:
         report['profile_sha256'] = hashlib.sha256(args.profile.read_bytes()).hexdigest()
     child_env = dict(os.environ)
     log = (folder / 'launch.log').open('w')
-    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                             start_new_session=True, env=child_env)
     rclpy.init()
     n = rclpy.create_node('vehicle_regression_observer', parameter_overrides=[
@@ -213,7 +276,8 @@ def main():
                   ('/global_costmap/costmap', OccupancyGrid)]
     subs = [n.create_subscription(typ, topic, lambda m, t=topic: cb(t, m), qos_profile_sensor_data)
             for topic, typ in items]
-    action = ActionClient(n, NavigateToPose, '/navigate_to_pose')
+    action = (ActionClient(n, NavigateThroughPoses, '/navigate_through_poses') if args.through
+              else ActionClient(n, NavigateToPose, '/navigate_to_pose'))
     def spin(seconds):
         nonlocal minimum_available, zero_mode, cancel_future, last_zero
         end = time.monotonic() + seconds
@@ -292,17 +356,23 @@ def main():
             xy = target[:2]
             target_yaw = float(target[2]) if args.poses else 0.
             zero_mode = False
-            goal = NavigateToPose.Goal()
-            goal.pose.header.frame_id = 'map'
-            goal.pose.pose.position.x, goal.pose.pose.position.y = map(float, xy)
-            goal.pose.pose.orientation.z = math.sin(target_yaw / 2.)
-            goal.pose.pose.orientation.w = math.cos(target_yaw / 2.)
+            poses = []
+            for point in [*waypoints, xy]:
+                stamped = PoseStamped()
+                stamped.header.frame_id = 'map'
+                stamped.pose.position.x, stamped.pose.position.y = map(float, point)
+                stamped.pose.orientation.z = math.sin(target_yaw / 2.)
+                stamped.pose.orientation.w = math.cos(target_yaw / 2.)
+                poses.append(stamped)
+            goal = (NavigateThroughPoses.Goal(poses=poses) if args.through
+                    else NavigateToPose.Goal(pose=poses[0]))
             handle = wait(action.send_goal_async(goal), 5)
             if not handle.accepted:
                 raise RuntimeError('goal rejected')
             result = handle.get_result_async()
             active_handle, active_result = handle, result
             goal_start = time.monotonic()
+            first_goal_row = len(rows)
             sim_start = current['clock']
             initial = list(current['truth'])
             last_truth = list(initial)
@@ -371,6 +441,15 @@ def main():
             spin(args.settle_seconds)
             g['settled_truth'] = list(current['truth'])
             g['settled_error_m'] = math.dist(current['truth'], xy)
+            positions = [row['truth'] for row in rows[first_goal_row:] if row['truth']]
+            if args.through:
+                g['via_evidence'] = waypoint_evidence(waypoints, positions, args.via_radius)
+            else:
+                # The bounded history improves braking resolution but overlaps the
+                # end of the coarse samples, so never use it for waypoint ordering.
+                positions.extend(values[:2] for received, _, values in parking_history['truth']
+                                 if received >= goal_start)
+                g['sampled_overshoot_m'] = sampled_overshoot_m(initial, xy, positions)
             if args.poses:
                 g['settled_truth_yaw_rad'] = current.get('truth_yaw')
                 g['settled_yaw_error_rad'] = abs(math.remainder(
@@ -378,7 +457,7 @@ def main():
             g['safe_after_stop'] = list(current['safe'])
             g['odom_after_stop'] = current['odom']
             g['wheel_after_stop'] = current['wheel_max']
-            g['parking_evidence'] = parking_evidence(parking_history, time.monotonic(), current['clock'])
+            g['parking_evidence'] = parking_snapshot(parking_history, lambda: current['clock'], spin)
             if args.localization_stability_seconds:
                 stationary_velocity_history = {'source_odom': [], 'odom': []}
                 stable_start = current['clock']
@@ -398,6 +477,10 @@ def main():
                                            map_stamp=transform.header.stamp.sec + transform.header.stamp.nanosec / 1e9)
                     except Exception:
                         pass
+                    latest = max(observation['truth_stamp'], observation.get('map_stamp', 0.))
+                    observation['clock'] = synchronized_clock(latest, lambda: current['clock'], spin)
+                    if observation['clock'] > stable_end:
+                        break
                     if not stability_samples or observation['clock'] > stability_samples[-1]['clock']:
                         stability_samples.append(observation)
                     spin(.05)
@@ -409,7 +492,7 @@ def main():
                 g['stationary_velocity'] = stationary_velocity_evidence(
                     stationary_velocity_history, stable_start, stable_end)
                 stationary_velocity_history = None
-                g['parking_after_stability'] = parking_evidence(parking_history, time.monotonic(), current['clock'])
+                g['parking_after_stability'] = parking_snapshot(parking_history, lambda: current['clock'], spin)
             report['goals'].append(g)
             save()
             summary = dict(g)
@@ -426,6 +509,7 @@ def main():
         report['real_time_factor'] = current['clock'] / (time.monotonic() - start)
         report['passed'] = not report.get('external_localization_fault') and len(report['goals']) == len(goals) and all(
             g.get('status') == 4 and not g['stalled']
+            and (not args.through or g['via_evidence']['passed'])
             and max(g['truth_error_m'], g['settled_error_m']) <= args.tolerance
             and (not args.poses or max(g['truth_yaw_error_at_result_rad'],
                                        g['settled_yaw_error_rad']) <= args.yaw_tolerance)
@@ -451,23 +535,40 @@ def main():
                 spin(.75)
             except Exception:
                 pass
+        # Deactivate Nav2 while Gazebo still supplies clock, scans and TF.
+        # Keep publishing zero during the transition, even on a failed run.
+        if report.get('ready') and not args.launch_file and proc.poll() is None and rclpy.ok():
+            try:
+                manager = n.create_client(ManageLifecycleNodes, '/lifecycle_manager_navigation/manage_nodes')
+                if not manager.wait_for_service(timeout_sec=2.0):
+                    raise RuntimeError('Navigation manager unavailable during shutdown')
+                request = ManageLifecycleNodes.Request(command=ManageLifecycleNodes.Request.PAUSE)
+                report['navigation_paused'] = wait(manager.call_async(request), 5.0).success
+            except (Exception, KeyboardInterrupt) as exc:
+                report['navigation_paused'] = False
+                report['pause_error'] = repr(exc)
         report['minimum_available_mib'] = minimum_available if math.isfinite(minimum_available) else None
         if report.get('external_localization_fault') or report.get('error'):
             report['passed'] = False
+        report['navigation_passed'] = report.get('passed', False)
+        report['passed'] = False
         save()
         (folder / 'samples.json').write_text(json.dumps(rows))
-        try:
-            os.killpg(proc.pid, signal.SIGINT)
-        except ProcessLookupError:
-            pass
-        try:
-            proc.wait(timeout=12)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait(timeout=5)
+        forced = stop_launch(proc)
         n.destroy_node()
         rclpy.try_shutdown()
         log.close()
+        with (folder / 'launch.log').open(errors='replace') as lines:
+            shutdown = shutdown_evidence(lines, require_startup=args.launch_file is None)
+            lines.seek(0)
+            report['controller_timing'] = controller_timing_evidence(lines)
+        shutdown['returncode'] = proc.returncode
+        shutdown['forced'] = forced
+        shutdown['passed'] = (shutdown['passed'] and proc.returncode == 0 and not forced
+                              and report.get('navigation_paused', True))
+        report['shutdown'] = shutdown
+        report['passed'] = report['navigation_passed'] and shutdown['passed']
+        save()
     return 0 if report.get('passed') and not report.get('error') else 1
 
 

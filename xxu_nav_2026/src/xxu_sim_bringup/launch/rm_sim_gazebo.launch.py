@@ -9,11 +9,10 @@ import xml.etree.ElementTree as ET
 from ament_index_python.packages import get_package_prefix, get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (
-    DeclareLaunchArgument, IncludeLaunchDescription, LogInfo, OpaqueFunction,
+    DeclareLaunchArgument, ExecuteProcess, LogInfo, OpaqueFunction, Shutdown,
     RegisterEventHandler, SetEnvironmentVariable, TimerAction,
 )
 from launch.event_handlers import OnShutdown
-from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
@@ -143,6 +142,12 @@ def _scan_height(value, name):
     return height
 
 
+def gazebo_exited(event, context):
+    if context.is_shutdown:
+        return []
+    return [Shutdown(reason=f'Gazebo exited with status {event.returncode}')]
+
+
 def launch_setup(context):
     contract = interfaces()
     if LaunchConfiguration('gimbal_mode').perform(context) != 'hold':
@@ -240,6 +245,7 @@ def launch_setup(context):
             node('xxu_chassis_controller', 'chassis_controller', 'dynamic_test_chassis_controller', params),
         ]
 
+    server_args = [] if lc('gazebo_gui').perform(context) == 'true' else ['-s', '--headless-rendering']
     actions = [
         LogInfo(msg=f'rm_sim_26 lidar_mode={lidar_mode}; robot={profile.name}; '
                     f'rgl_point_timing={rgl_point_timing} (uniform is an assumed scan model)'),
@@ -249,11 +255,11 @@ def launch_setup(context):
             OpaqueFunction(function=lambda context: temporary.cleanup())])),
         SetEnvironmentVariable('GZ_SIM_RESOURCE_PATH', ':'.join(filter(None, [
             os.path.join(share, 'models'), os.path.join(sim_share, 'models'), os.environ.get('GZ_SIM_RESOURCE_PATH', '')]))),
-        IncludeLaunchDescription(PythonLaunchDescriptionSource(os.path.join(
-            get_package_share_directory('ros_gz_sim'), 'launch', 'gz_sim.launch.py')),
-            launch_arguments={'gz_args': ('-r ' if lc('gazebo_gui').perform(context) == 'true'
-                                         else '-r -s --headless-rendering ') + world,
-                              'on_exit_shutdown': 'true'}.items()),
+        # Keep Gazebo itself as the managed process. A shell wrapper can
+        # swallow SIGINT and leave the simulator running after Launch exits.
+        ExecuteProcess(
+            cmd=['gz', 'sim', '-r', *server_args, world, '--force-version', '8'],
+            name='gazebo', output='screen', shell=False, on_exit=gazebo_exited),
         *navigation_static_actions(robot, contract.frame('navigation_base'),
             [contract.frame('lidar_compensated')] +
             ([contract.frame('rm_lidar'), 'livox_lidar_imu'] if custom_robot else []),

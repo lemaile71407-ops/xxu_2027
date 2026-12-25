@@ -13,6 +13,39 @@ import yaml
 from .interfaces import interfaces
 
 
+def mppi_40hz_parameters(source, *, crossing_yield=False):
+    """Build the explicit RMUL simulation profile without changing the source map."""
+    params = copy.deepcopy(source)
+    controller = params['controller_server']['ros__parameters']
+    follow = controller['FollowPath']
+    if follow['motion_model'] != 'Omni':
+        raise ValueError('40 Hz straight approach requires MPPI Omni')
+    frequency_hz = 40.0
+    controller['controller_frequency'] = frequency_hz
+    params['velocity_smoother']['ros__parameters']['smoothing_frequency'] = frequency_hz
+    # A stamped odom pose can be newer than map->odom. Use the planner frame
+    # for the rolling window so MPPI need not wait for a goal transform.
+    local = params['local_costmap']['local_costmap']['ros__parameters']
+    global_map = params['global_costmap']['global_costmap']['ros__parameters']
+    local['global_frame'] = global_map['global_frame']
+    follow.update(time_steps=64, model_dt=1.0 / frequency_hz, batch_size=1000,
+                  temperature=0.035, gamma=0.020)
+    # Preserve the stock cost parameters and handoff distance on straight runs.
+    for critic in ('GoalCritic', 'PathFollowCritic'):
+        if critic in follow['critics']:
+            index = follow['critics'].index(critic)
+            follow['critics'][index] = 'Route' + critic
+            follow['Route' + critic] = follow.pop(critic)
+    if 'StraightApproachCritic' not in follow['critics']:
+        follow['critics'].append('StraightApproachCritic')
+    if crossing_yield and 'CrossingCritic' not in follow['critics']:
+        follow['critics'].append('CrossingCritic')
+    follow['StraightApproachCritic'] = {
+        'enabled': True, 'cost_weight': 7.0, 'braking_mps2': 0.7, 'stopping_margin_m': 0.055,
+    }
+    return params
+
+
 def continuous_spin_parameters(source, *, rate=0.5):
     """Explicit Omni-only trial; retain collision, freshness and stopping limits."""
     if not math.isfinite(rate) or not 0 < abs(rate) <= 0.5:

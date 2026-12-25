@@ -34,8 +34,22 @@ class StartupReadinessTest(unittest.TestCase):
             ready.observe(Bool(data=False))
         self.assertFalse(ready.check(10.7, 0)[0])
 
+    def test_static_map_required_before_activation(self):
+        node = SimpleNamespace(request_sent=False, map_ready=False, client=Mock(), readiness=Mock(),
+                               get_logger=Mock(), get_clock=Mock(), startup_complete=Mock())
+        node.client.service_is_ready.return_value = True
+        node.readiness.check.return_value = (True, [])
+        startup = self.module.NavigationStartup
+        info = SimpleNamespace(width=2, height=1, resolution=.05)
+        startup.observe_map(node, SimpleNamespace(info=info, data=[]))
+        startup.try_start(node)
+        node.client.call_async.assert_not_called()
+        startup.observe_map(node, SimpleNamespace(info=info, data=[0, 100]))
+        startup.try_start(node)
+        node.client.call_async.assert_called_once()
+
     def test_navigation_cannot_start_without_cpp_tf_readiness(self):
-        node = SimpleNamespace(request_sent=False, client=Mock(), readiness=Mock(),
+        node = SimpleNamespace(request_sent=False, map_ready=True, client=Mock(), readiness=Mock(),
             get_logger=Mock(), get_clock=Mock(), startup_complete=Mock())
         node.client.service_is_ready.return_value = True
         node.readiness.check.return_value = (False, ['TF unavailable'])
